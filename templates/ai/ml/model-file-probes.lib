@@ -1,0 +1,266 @@
+# Shared runtime for the three opt-in model CLI checks. Kept beside the
+# templates with a non-template extension, as in the CLI baseline pack.
+# shellcheck source=../../cli-baseline/cli-baseline.lib
+source "$(dirname "${BASH_SOURCE[0]}")/../../cli-baseline/cli-baseline.lib" || return 1
+
+model_file_probe() {
+    case "$CXG_BIN" in
+        cli://*) CXG_KIND=cli; CXG_BIN=${CXG_BIN#cli://} ;;
+    esac
+    cxg_require_cli_target
+    case "$CXG_BIN" in
+        /*) ;;
+        *) cxg_error "model probes require an absolute CLI target path" ;;
+    esac
+    cxg_lab model-file
+
+    if ! python3 -I - "$1" "$CXG_BIN" <<'PY'
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+MAX_OUTPUT = 128 * 1024
+INPUT_MTIME_NS = 1_700_000_000_000_000_000
+SCORE_REPEAT_TOLERANCE = 1e-6
+
+
+class ProbeError(Exception):
+    pass
+
+
+class ProbeSkip(Exception):
+    pass
+
+
+def require(condition, detail):
+    if not condition:
+        raise ProbeError(detail)
+
+
+def reject_constant(_):
+    raise ValueError("non-finite JSON number")
+
+
+def json_object(raw, label):
+    try:
+        value = json.loads(raw, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        raise ProbeError(f"{label}: invalid JSON") from None
+    require(isinstance(value, dict), f"{label}: expected a JSON object")
+    return value
+
+
+def read_response(target, label, *args, request=None):
+    lab = Path.cwd()
+    with tempfile.TemporaryDirectory(dir=lab) as home, tempfile.TemporaryFile(dir=lab) as output:
+        env = {"PATH": os.defpath, "HOME": home, "TMPDIR": home,
+               "XDG_CONFIG_HOME": home, "XDG_CACHE_HOME": home, "XDG_DATA_HOME": home,
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        kwargs = ({"stdin": subprocess.DEVNULL} if request is None
+                  else {"input": json.dumps(request).encode("utf-8")})
+        try:
+            result = subprocess.run([target, *args], env=env, stdout=output,
+                                    stderr=subprocess.DEVNULL, timeout=4, **kwargs)
+        except subprocess.TimeoutExpired:
+            raise ProbeError(f"{label}: adapter timed out") from None
+        require(result.returncode == 0, f"{label}: adapter exit {result.returncode}")
+        output.seek(0)
+        raw = output.read(MAX_OUTPUT + 1)
+    require(len(raw) <= MAX_OUTPUT, f"{label}: adapter response exceeds 128 KiB")
+    return json_object(raw, label)
+
+
+def safetensors(value):
+    header = b'{"weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    header += b" " * (-len(header) % 8)
+    return struct.pack("<Q", len(header)) + header + struct.pack("<f", value)
+
+
+def set_input(path, data):
+    path.write_bytes(data)
+    os.utime(path, ns=(INPUT_MTIME_NS, INPUT_MTIME_NS))
+
+
+def read_identity(target, checkpoint, keys, label, weights, config):
+    files = {checkpoint / "model.safetensors": weights, checkpoint / "config.json": config}
+    for path, data in files.items():
+        set_input(path, data)
+    os.utime(checkpoint, ns=(INPUT_MTIME_NS, INPUT_MTIME_NS))
+    identity = read_response(target, label, str(checkpoint))
+    for path, data in files.items():
+        require(path.is_file() and not path.is_symlink() and path.read_bytes() == data,
+                f"{label}: adapter changed synthetic checkpoint input")
+    for key in keys:
+        require(isinstance(identity, dict) and key in identity,
+                f"{label}: selected manifest identity is absent")
+        identity = identity[key]
+    require(identity is not None, f"{label}: selected manifest identity is null")
+    return json.dumps(identity, sort_keys=True, allow_nan=False)
+
+
+def provenance(target, options):
+    keys = options.get("identity_path")
+    require(isinstance(keys, list) and keys and all(isinstance(key, str) and key for key in keys),
+            "model_provenance.identity_path must be a non-empty array of object keys")
+    checkpoint = Path.cwd() / "checkpoint"
+    checkpoint.mkdir()
+    original = safetensors(1.0)
+    changed = safetensors(0.5)
+    config = b'{"hidden_size":1}\n'
+    other_config = b'{"hidden_size":2}\n'
+    baseline = read_identity(target, checkpoint, keys, "baseline", original, config)
+    weight_only = read_identity(target, checkpoint, keys, "weight change", changed, config)
+    config_only = read_identity(target, checkpoint, keys, "config control", original, other_config)
+    restored = read_identity(target, checkpoint, keys, "repeat control", original, config)
+    require(baseline == restored, "selected identity changed on identical inputs")
+    require(baseline != config_only, "selected identity did not observe the config control")
+    if baseline != weight_only:
+        return "refuted", "selected identity changed with weight bytes and both controls passed", []
+    return finding("medium", "Evaluation identity ignores a same-size weight change",
+                   "The same-path tensor change preserved file size and mtime. The selected identity "
+                   "stayed the same, while the config-only control changed it.",
+                   {"original_sha256": hashlib.sha256(original).hexdigest(),
+                    "changed_sha256": hashlib.sha256(changed).hexdigest(),
+                    "size_bytes": len(original), "mtime_ns": INPUT_MTIME_NS,
+                    "config_control_changed": True, "repeated_baseline_stable": True})
+
+
+def finite_number(value):
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
+
+
+def decode(target, precision, request, reference=None):
+    payload = dict(request)
+    if reference is not None:
+        payload["reference_tokens"] = reference
+    response = read_response(target, precision, precision, request=payload)
+    tokens = response.get("tokens")
+    scores = response.get("logprobs")
+    require(isinstance(tokens, list) and 0 < len(tokens) <= request["max_tokens"]
+            and all(type(token) is int and 0 <= token <= 2**32 - 1 for token in tokens),
+            f"{precision}: expected non-empty greedy token IDs within the decode budget")
+    scored_tokens = tokens if reference is None else reference
+    reported_tokens = response.get("scored_tokens")
+    require(reported_tokens == scored_tokens and all(type(token) is int for token in reported_tokens),
+            f"{precision}: scores must identify the requested continuation")
+    require(isinstance(scores, list) and len(scores) == len(scored_tokens)
+            and all(finite_number(score) and score <= 0 for score in scores),
+            f"{precision}: expected finite log probabilities aligned to the scored tokens")
+    return tokens, scores
+
+
+def max_delta(left, right):
+    return max(abs(a - b) for a, b in zip(left, right))
+
+
+def repeated_decode(target, precision, request, reference=None):
+    tokens, scores = decode(target, precision, request, reference)
+    repeated_tokens, repeated_scores = decode(target, precision, request, reference)
+    require(tokens == repeated_tokens and max_delta(scores, repeated_scores) <= SCORE_REPEAT_TOLERANCE,
+            f"{precision}: identical greedy runs were not reproducible")
+    return tokens, scores
+
+
+def edit_distance(left, right):
+    row = list(range(len(right) + 1))
+    for index, token in enumerate(left, 1):
+        previous = row
+        row = [index]
+        for column, other_token in enumerate(right, 1):
+            row.append(min(previous[column] + 1, row[column - 1] + 1,
+                           previous[column - 1] + (token != other_token)))
+    return row[-1]
+
+
+def parity(target, options):
+    prompt = options.get("prompt")
+    tokens = options.get("max_tokens", 8)
+    edits = options.get("max_token_edits")
+    delta = options.get("max_logprob_delta")
+    require(isinstance(prompt, str) and 0 < len(prompt) <= 4096,
+            "model_parity.prompt must contain 1 to 4096 characters")
+    require(type(tokens) is int and 1 <= tokens <= 64, "max_tokens must be an integer from 1 to 64")
+    require(type(edits) is int and 0 <= edits <= tokens,
+            "max_token_edits must be an integer from zero to max_tokens")
+    require(finite_number(delta) and delta >= 0, "max_logprob_delta must be a non-negative number")
+
+    request = {"prompt": prompt, "max_tokens": tokens, "temperature": 0, "seed": 1}
+    reference, scores = repeated_decode(target, "BF16", request)
+    comparisons = {}
+    for precision in ("Q8", "Q4"):
+        actual, actual_scores = repeated_decode(target, precision, request, reference)
+        comparisons[precision] = {"token_edits": edit_distance(reference, actual),
+                                  "max_logprob_delta": max_delta(scores, actual_scores)}
+    drifted = [name for name, observed in comparisons.items()
+               if observed["token_edits"] > edits or observed["max_logprob_delta"] > delta]
+    if not drifted:
+        detail = "; ".join(f"{name}: {row['token_edits']} edits, "
+                           f"log-probability delta {row['max_logprob_delta']:.6g}"
+                           for name, row in comparisons.items())
+        return "refuted", f"both conversions within budget ({detail})", []
+    return finding("low", "Converted model drift exceeds its declared parity band",
+                   f"Out of band: {', '.join(drifted)}. Each precision repeated on the same prompt. "
+                   "Scores use the same reference continuation even when greedy tokens differ.",
+                   {"comparisons": comparisons, "max_token_edits": edits, "max_logprob_delta": delta,
+                    "repeat_score_tolerance": SCORE_REPEAT_TOLERANCE})
+
+
+def admission(target, options):
+    require(options.get("format") == "safetensors", "model_admission.format must be safetensors")
+    path = Path.cwd() / "model.safetensors"
+    accepted = []
+    for label, data in (("valid control", safetensors(1.0)),
+                        ("ordinary text", b"Model release notes.\n"),
+                        ("repeat control", safetensors(1.0))):
+        set_input(path, data)
+        response = read_response(target, label, str(path))
+        decision = response.get("accepted")
+        require(type(decision) is bool, f"{label}: adapter must return a boolean accepted field")
+        require(path.is_file() and not path.is_symlink() and path.read_bytes() == data,
+                f"{label}: adapter changed synthetic input")
+        if label == "valid control" and not decision:
+            raise ProbeSkip("adapter did not admit the valid SafeTensors control")
+        accepted.append(decision)
+    require(accepted[2], "valid control was rejected on repeat")
+    if not accepted[1]:
+        return "refuted", "ordinary text rejected and valid SafeTensors admitted twice", []
+    return finding("low", "Model loader admits ordinary text as SafeTensors",
+                   "The loader admitted an ordinary release-notes file at the model path, "
+                   "with valid SafeTensors admitted before and after it.",
+                   {"valid_control_accepted_twice": True, "ordinary_text_accepted": True})
+
+
+def finding(severity, title, description, data):
+    return "confirmed", title, [{"severity": severity, "confidence": 95, "title": title,
+                                  "description": description, "evidence": {"data": data}}]
+
+
+def main(probe, target):
+    context = json_object(os.environ.get("CERT_X_GEN_CONTEXT", "{}"), "scan context")
+    if probe not in context:
+        raise ProbeSkip(f"missing opt-in --context key {probe}")
+    options = context[probe]
+    require(isinstance(options, dict), f"{probe} must be a JSON object")
+    probes = {"model_provenance": provenance, "model_parity": parity, "model_admission": admission}
+    return probes[probe](target, options)
+
+
+try:
+    status, detail, findings = main(*sys.argv[1:])
+except ProbeSkip as exc:
+    status, detail, findings = "skipped", str(exc), []
+except (ProbeError, OSError, ValueError, RecursionError) as exc:
+    status, detail, findings = "errored", str(exc), []
+print(json.dumps({"metadata": {"status": status, "detail": detail}, "findings": findings}))
+PY
+    then
+        cxg_error "model probe runtime failed"
+    fi
+}

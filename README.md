@@ -266,6 +266,12 @@ Please refer to the [CERT-X-GEN documentation](https://github.com/Bugb-Technolog
 - **Security Playbooks** — Detailed walkthroughs and learning content on the [BugB Blog](https://www.bugb.io/blogs)
 - **Template gaps at reachable exposure** — [docs/graph-template-gaps.md](docs/graph-template-gaps.md) ranks the sink classes and frameworks real applications reach that no template here probes, from optional code-graph tooling
 
+### Model-file CLI probes
+
+Run offline checks against synthetic inputs through `cli://` and typed `--context`.
+The [adapter contracts and examples](templates/ai/ml/README.md) cover evaluation
+manifest binding, conversion parity across BF16, Q8 and Q4, and model file-type admission.
+
 ### Template Skeletons
 
 Get started quickly with our template skeletons:
