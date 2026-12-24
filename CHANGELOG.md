@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`kafka-unauthenticated-access` no longer reports brokers that require a
+  login** (template 1.1.0). It counted any answer to `ApiVersions` as access, but
+  Kafka answers that request before login by design, so a SASL-protected broker
+  read as a confirmed critical. In fact any port that sent bytes back did. The
+  verdict now rests on `Metadata`, the first request a protected listener
+  refuses: a broker that serves it is confirmed, one that asks for a SASL login
+  or a client certificate is refuted, and anything else errors with no verdict,
+  so an unreachable port no longer reads as refuted. Brokers behind TLS are now
+  checked too. When a broker reports that its permissions let an anonymous client
+  describe things at most, the finding is low rather than critical. The evidence
+  (brokers, topics, permitted operations) now reaches the cxg report.
+- **`kafka-unauthenticated` runs again, without the same false alarm** (template
+  1.1.0). `set -e` ended the script on every target, which hid that it treated
+  any `kcat` output, error messages included, as a successful read. It now
+  confirms only on a real broker list, says so when `kcat` or `jq` is missing,
+  and reports under its own id. The "port open" and "JMX port open" findings are
+  gone: cxg counts any finding as confirmed, and an open port is not one.
+
 - **`grpc-reflection-abuse` no longer reports a finding when reflection is
   off** (template 1.1.0). A server that answered with `Unimplemented` produced
   an INFO "gRPC Reflection Not Available" finding, and cxg counts any finding
